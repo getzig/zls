@@ -1725,3 +1725,121 @@ test "features.completion: type-receiver and lexical completions align method vs
     }
     try std.testing.expectEqual(Transport.CompletionItemKind.method, lex_close_kind.?);
 }
+
+test "features.completion: inline anonymous container types in generic params, return types, var decls, and chains" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const expectLabels = struct {
+        fn check(
+            alloc: Allocator,
+            workspace: *Workspace,
+            uri: []const u8,
+            source: []const u8,
+            marker: []const u8,
+            expected: []const []const u8,
+            forbidden: []const []const u8,
+        ) !void {
+            const id = try workspace.openDocument(uri, 1, source);
+            const off: u32 = @intCast(std.mem.find(u8, source, marker).? + marker.len);
+            const comp = try completion(alloc, workspace, id, workspace.getDoc(id).line_index.byteOffsetToPosition(source, off), .{});
+            for (expected) |want| {
+                var found = false;
+                for (comp.items) |it| {
+                    if (std.mem.eql(u8, it.label, want)) {
+                        found = true;
+                        break;
+                    }
+                }
+                try std.testing.expect(found);
+            }
+            for (forbidden) |bad| {
+                for (comp.items) |it| {
+                    try std.testing.expect(!std.mem.eql(u8, it.label, bad));
+                }
+            }
+        }
+    }.check;
+
+    const prelude =
+        \\pub fn Path(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        pub fn fromRequestParts() @This() { return undefined; }
+        \\    };
+        \\}
+        \\pub fn Json(comptime T: type) type {
+        \\    return struct { value: T };
+        \\}
+        \\
+    ;
+
+    // 1. Wing-style generic extractor param `Path(struct { id: u64, slug: []const u8 })` mid-typing `path.value.`.
+    const wing_src = prelude ++
+        \\pub const Handler = struct {
+        \\    outer_tag: u32,
+        \\    pub fn getUser(self: @This(), path: Path(struct { id: u64, slug: []const u8 })) Json(struct { user_id: u64, ok: bool }) {
+        \\        _ = self.outer_tag;
+        \\        return .{ .value = .{ .user_id = path.value., .ok = true } };
+        \\    }
+        \\};
+    ;
+    try expectLabels(arena, &ws, "file:///tmp/comp_anon_wing.zig", wing_src, "path.value.", &.{ "id", "slug" }, &.{"outer_tag"});
+
+    // 2. Return-type generic inline struct completes `.user_id` and `.ok` inside nested struct init.
+    const ret_src = prelude ++
+        \\pub fn make() Json(struct { user_id: u64, ok: bool }) {
+        \\    return .{ .value = .{ . } };
+        \\}
+    ;
+    try expectLabels(arena, &ws, "file:///tmp/comp_anon_ret.zig", ret_src, ".value = .{ .", &.{ "user_id", "ok" }, &.{});
+
+    // 3. Type wrappers (`?struct`, `*const struct`), direct struct param, explicit-type local, and token dot-chain.
+    const wrapped_src = prelude ++
+        \\pub fn wrapped(
+        \\    opt_p: Path(?struct { score: i32 }),
+        \\    ptr_p: Path(*const struct { flag: bool }),
+        \\    direct: struct { count: usize },
+        \\) void {
+        \\    const local: Path(struct { token: []const u8 }) = undefined;
+        \\    _ = opt_p.value.?.score;
+        \\    _ = ptr_p.value.flag;
+        \\    _ = direct.count;
+        \\    _ = local.value.token;
+        \\    _ = Path(struct { a: u8, b: u16 }).fromRequestParts().value.a;
+        \\}
+    ;
+    try expectLabels(arena, &ws, "file:///tmp/comp_anon_wrap.zig", wrapped_src, "opt_p.value.?.", &.{"score"}, &.{});
+    try expectLabels(arena, &ws, "file:///tmp/comp_anon_wrap.zig", wrapped_src, "ptr_p.value.", &.{"flag"}, &.{});
+    try expectLabels(arena, &ws, "file:///tmp/comp_anon_wrap.zig", wrapped_src, "direct.", &.{"count"}, &.{});
+    try expectLabels(arena, &ws, "file:///tmp/comp_anon_wrap.zig", wrapped_src, "local.value.", &.{"token"}, &.{});
+    try expectLabels(arena, &ws, "file:///tmp/comp_anon_wrap.zig", wrapped_src, "fromRequestParts().value.", &.{ "a", "b" }, &.{});
+
+    // 4. Go-to-definition, `@This()` isolation, and `scopes_strictly_nested` invariant on clean code.
+    const clean_src = prelude ++
+        \\pub const Handler = struct {
+        \\    outer_tag: u32,
+        \\    pub fn getUser(self: @This(), path: Path(struct { id: u64 })) Json(struct { ok: bool }) {
+        \\        const local: Path(struct { n: i32 }) = .{ .value = .{ .n = @intCast(path.value.id) } };
+        \\        _ = self.outer_tag;
+        \\        return .{ .value = .{ .ok = local.value.n > 0 } };
+        \\    }
+        \\};
+    ;
+    const clean_id = try ws.openDocument("file:///tmp/comp_anon_clean.zig", 1, clean_src);
+    const clean_idx = try ws.ensureIndex(clean_id);
+    try std.testing.expect(clean_idx.scopes_strictly_nested);
+
+    const id_off: u32 = @intCast(std.mem.find(u8, clean_src, "path.value.id").? + "path.value.".len);
+    const id_target = (try ws.resolveSymbolAt(clean_id, id_off)).?;
+    try std.testing.expectEqualStrings("id", clean_idx.decls[@backingInt(id_target.decl.decl_index)].name);
+
+    const self_off: u32 = @intCast(std.mem.find(u8, clean_src, "self.outer_tag").? + "self.".len);
+    const self_target = (try ws.resolveSymbolAt(clean_id, self_off)).?;
+    try std.testing.expectEqualStrings("outer_tag", clean_idx.decls[@backingInt(self_target.decl.decl_index)].name);
+}

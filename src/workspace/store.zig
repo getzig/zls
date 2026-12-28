@@ -3019,6 +3019,9 @@ const IndexBuilder = struct {
                         var kind: DeclKind = if (is_const) .constant else .variable;
                         var body_scope: OptionalScope = .none;
 
+                        if (vd.ast.type_node.unwrap()) |type_n| {
+                            try self.indexExpr(scope, type_n);
+                        }
                         if (vd.ast.init_node.unwrap()) |init_n| {
                             const init_tag = tree.nodeTag(init_n);
                             if (isContainerDeclTag(init_tag)) {
@@ -3198,7 +3201,7 @@ const IndexBuilder = struct {
             .node = decl_node.toOptional(),
         });
 
-        // Index function parameters into `fn_scope`.
+        // Index function parameters and their type expressions into `fn_scope`.
         var it = proto.iterate(tree);
         while (it.next()) |param| {
             if (param.name_token) |ntok| {
@@ -3214,6 +3217,12 @@ const IndexBuilder = struct {
                     });
                 }
             }
+            if (param.type_expr) |te| {
+                try self.indexExpr(fn_scope, te);
+            }
+        }
+        if (proto.ast.return_type.unwrap()) |rt| {
+            try self.indexExpr(fn_scope, rt);
         }
 
         if (proto.name_token) |ntok| {
@@ -3524,6 +3533,7 @@ const IndexBuilder = struct {
             => {
                 var sbuf: [2]Ast.Node.Index = undefined;
                 if (tree.fullStructInit(&sbuf, node)) |si| {
+                    if (si.ast.type_expr.unwrap()) |te| try self.indexExpr(scope, te);
                     for (si.ast.fields) |f| try self.indexExpr(scope, f);
                 }
             },
@@ -3538,7 +3548,36 @@ const IndexBuilder = struct {
             => {
                 var abuf: [2]Ast.Node.Index = undefined;
                 if (tree.fullArrayInit(&abuf, node)) |ai| {
+                    if (ai.ast.type_expr.unwrap()) |te| try self.indexExpr(scope, te);
                     for (ai.ast.elements) |el| try self.indexExpr(scope, el);
+                }
+            },
+            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
+                if (tree.fullPtrType(node)) |pt| {
+                    if (pt.ast.sentinel.unwrap()) |s| try self.indexExpr(scope, s);
+                    if (pt.ast.align_node.unwrap()) |a| try self.indexExpr(scope, a);
+                    if (pt.ast.addrspace_node.unwrap()) |as| try self.indexExpr(scope, as);
+                    try self.indexExpr(scope, pt.ast.child_type);
+                }
+            },
+            .optional_type => {
+                try self.indexExpr(scope, tree.nodeData(node).node);
+            },
+            .array_type, .array_type_sentinel => {
+                if (tree.fullArrayType(node)) |at| {
+                    try self.indexExpr(scope, at.ast.elem_count);
+                    if (at.ast.sentinel.unwrap()) |s| try self.indexExpr(scope, s);
+                    try self.indexExpr(scope, at.ast.elem_type);
+                }
+            },
+            .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
+                var pbuf: [1]Ast.Node.Index = undefined;
+                if (tree.fullFnProto(&pbuf, node)) |fp| {
+                    var it = fp.iterate(tree);
+                    while (it.next()) |param| {
+                        if (param.type_expr) |te| try self.indexExpr(scope, te);
+                    }
+                    if (fp.ast.return_type.unwrap()) |rt| try self.indexExpr(scope, rt);
                 }
             },
             .error_set_decl => {

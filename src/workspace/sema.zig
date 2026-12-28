@@ -2876,6 +2876,13 @@ fn resolveTypeTokensWithEnv(
                 cur = skipBalancedParensForward(tree, cur + 1, end_tok);
             }
         }
+    } else if (findContainerScopeAtToken(tree, index, cur, end_tok)) |cs| {
+        ty = .{ .container = .{
+            .doc_id = doc_id,
+            .scope = cs.scope,
+            .env_id = env_id,
+        } };
+        cur = cs.next_tok;
     }
 
     while (cur < end_tok) {
@@ -2938,6 +2945,61 @@ fn resolveTypeTokensWithEnv(
         ty = ty.wrapErrorUnion();
     }
     return ty;
+}
+
+/// Resolves an inline container type (`struct { ... }`, `packed struct(u32) { ... }`,
+/// `enum { ... }`, `union(enum) { ... }`, `opaque { ... }`) to its indexed scope and
+/// the token right after its closing `}`.
+fn findContainerScopeAtToken(
+    tree: *const Ast,
+    index: *const DocumentIndex,
+    start_tok: Ast.TokenIndex,
+    end_tok: Ast.TokenIndex,
+) ?struct { scope: ScopeIndex, next_tok: Ast.TokenIndex } {
+    var kw = start_tok;
+    const first_tag = tree.tokenTag(kw);
+    if (first_tag == .keyword_packed or first_tag == .keyword_extern) {
+        if (kw + 1 >= end_tok) return null;
+        kw += 1;
+    }
+    switch (tree.tokenTag(kw)) {
+        .keyword_struct, .keyword_enum, .keyword_union, .keyword_opaque => {},
+        else => return null,
+    }
+    var scan = kw + 1;
+    if (scan < end_tok and tree.tokenTag(scan) == .l_paren) {
+        scan = skipBalancedParensForward(tree, scan, end_tok);
+    }
+    if (scan >= end_tok or tree.tokenTag(scan) != .l_brace) return null;
+
+    var depth: i32 = 0;
+    while (scan < end_tok) : (scan += 1) {
+        switch (tree.tokenTag(scan)) {
+            .l_brace => depth += 1,
+            .r_brace => {
+                depth -= 1;
+                if (depth == 0) {
+                    const start_byte = tree.tokenStart(start_tok);
+                    var cur: ?ScopeIndex = findScopeAt(index, start_byte);
+                    while (cur) |sidx| {
+                        const sc = index.scopes[@backingInt(sidx)];
+                        if (sc.start_byte == start_byte) {
+                            switch (sc.kind) {
+                                .container_struct, .container_enum, .container_union, .container_opaque => {
+                                    return .{ .scope = sidx, .next_tok = scan + 1 };
+                                },
+                                else => {},
+                            }
+                        }
+                        cur = sc.parent.unwrap();
+                    }
+                    return null;
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
 }
 
 /// Forward-resolves a simple identifier / dot-chain expression starting at `start_tok`
