@@ -2246,6 +2246,32 @@ pub fn findByUri(self: *const Store, uri: []const u8) ?DocId {
     return self.uri_to_id.get(uri);
 }
 
+/// Finds a tracked document by URI, falling back to a read-only disk load for local `.zig`/`.zon` files
+/// (e.g. external libraries or stdlib opened without `textDocument/didOpen`).
+pub fn findOrLoadByUri(self: *Store, uri: []const u8) Allocator.Error!?DocId {
+    if (self.uri_to_id.get(uri)) |id| return id;
+    const path = uri_mod.uriToPath(self.gpa, uri) catch |err| switch (err) {
+        error.UnsupportedUriScheme => return null,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer self.gpa.free(path);
+    if (!std.mem.endsWith(u8, path, ".zig") and !std.mem.endsWith(u8, path, ".zon")) {
+        return null;
+    }
+    const id = (try self.loadFileFromDisk(path)) orelse return null;
+    try self.registerAliasUri(uri, id);
+    return id;
+}
+
+fn registerAliasUri(self: *Store, uri: []const u8, id: DocId) Allocator.Error!void {
+    if (self.uri_to_id.contains(uri)) return;
+    const alias_dup = try self.gpa.dupe(u8, uri);
+    errdefer self.gpa.free(alias_dup);
+    try self.alias_uris.ensureUnusedCapacity(self.gpa, 1);
+    try self.uri_to_id.put(self.gpa, alias_dup, id);
+    self.alias_uris.appendAssumeCapacity(alias_dup);
+}
+
 pub fn findByPath(self: *const Store, path: []const u8) ?DocId {
     return self.path_to_id.get(path);
 }
@@ -2271,13 +2297,7 @@ pub fn openDocument(self: *Store, uri: []const u8, version: ?i64, text: []const 
         self.gpa.free(path);
         const doc = self.getDoc(existing_id);
         // Register differently-encoded alias URI so subsequent `applyChanges(uri)`/`closeDocument(uri)` hit.
-        if (!self.uri_to_id.contains(uri)) {
-            const alias_dup = try self.gpa.dupe(u8, uri);
-            errdefer self.gpa.free(alias_dup);
-            try self.alias_uris.ensureUnusedCapacity(self.gpa, 1);
-            try self.uri_to_id.put(self.gpa, alias_dup, existing_id);
-            self.alias_uris.appendAssumeCapacity(alias_dup);
-        }
+        try self.registerAliasUri(uri, existing_id);
         try self.replaceDocumentSource(doc, text);
         doc.is_deleted = false;
         doc.is_open = true;

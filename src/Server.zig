@@ -877,7 +877,7 @@ fn dispatch(self: *Server, arena: Allocator, obj: std.json.ObjectMap, req_id: ?T
             try self.transport.writeError(id, .invalid_params, "Missing CallHierarchyItem");
             return;
         };
-        const doc_id = self.workspace.findByUri(item.uri) orelse {
+        const doc_id = (try self.workspace.findOrLoadByUri(item.uri)) orelse {
             try self.transport.writeResponse(id, &[_]Transport.CallHierarchyIncomingCall{});
             return;
         };
@@ -889,7 +889,7 @@ fn dispatch(self: *Server, arena: Allocator, obj: std.json.ObjectMap, req_id: ?T
             try self.transport.writeError(id, .invalid_params, "Missing CallHierarchyItem");
             return;
         };
-        const doc_id = self.workspace.findByUri(item.uri) orelse {
+        const doc_id = (try self.workspace.findOrLoadByUri(item.uri)) orelse {
             try self.transport.writeResponse(id, &[_]Transport.CallHierarchyOutgoingCall{});
             return;
         };
@@ -1963,7 +1963,7 @@ fn requireDoc(self: *Server, id: Transport.RequestId, params: ?std.json.Value, e
         try self.transport.writeError(id, .invalid_params, "Missing textDocument.uri");
         return null;
     };
-    return self.workspace.findByUri(uri) orelse {
+    return (try self.workspace.findOrLoadByUri(uri)) orelse {
         try self.transport.writeResponse(id, empty_reply);
         return null;
     };
@@ -1974,7 +1974,7 @@ fn requireDocPos(self: *Server, id: Transport.RequestId, params: ?std.json.Value
         try self.transport.writeError(id, .invalid_params, "Missing textDocument/position");
         return null;
     };
-    const doc_id = self.workspace.findByUri(loc.uri) orelse {
+    const doc_id = (try self.workspace.findOrLoadByUri(loc.uri)) orelse {
         try self.transport.writeResponse(id, empty_reply);
         return null;
     };
@@ -1990,7 +1990,7 @@ fn requireDocRange(self: *Server, id: Transport.RequestId, params: ?std.json.Val
         try self.transport.writeError(id, .invalid_params, "Missing range");
         return null;
     };
-    const doc_id = self.workspace.findByUri(uri) orelse {
+    const doc_id = (try self.workspace.findOrLoadByUri(uri)) orelse {
         try self.transport.writeResponse(id, empty_reply);
         return null;
     };
@@ -3423,4 +3423,124 @@ test "Server: textDocument/documentSymbol negotiates hierarchicalDocumentSymbolS
         // No `tags` when client doesn't advertise `tagSupport`
         try std.testing.expect(items[3].object.get("tags") == null);
     }
+}
+
+test "Server: read-only disk fallback serves external .zig files without prior didOpen" {
+    const test_util = @import("test_util.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base_abs = try test_util.tmpDirRealPath(gpa, io, &tmp);
+    defer gpa.free(base_abs);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ext_lib.zig",
+        .data =
+        \\pub const Config = struct {
+        \\    port: u16,
+        \\};
+        \\pub fn make() Config {
+        \\    return .{ .port = 8080 };
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "notes.txt",
+        .data = "pub const ignored = 1;\n",
+    });
+
+    const ext_path = try std.Io.Dir.path.join(gpa, &.{ base_abs, "ext_lib.zig" });
+    defer gpa.free(ext_path);
+    const ext_uri = try Transport.pathToUri(gpa, ext_path);
+    defer gpa.free(ext_uri);
+
+    const missing_path = try std.Io.Dir.path.join(gpa, &.{ base_abs, "missing.zig" });
+    defer gpa.free(missing_path);
+    const missing_uri = try Transport.pathToUri(gpa, missing_path);
+    defer gpa.free(missing_uri);
+
+    const txt_path = try std.Io.Dir.path.join(gpa, &.{ base_abs, "notes.txt" });
+    defer gpa.free(txt_path);
+    const txt_uri = try Transport.pathToUri(gpa, txt_path);
+    defer gpa.free(txt_uri);
+
+    var sess = LspTestSession.init(gpa);
+    defer sess.deinit();
+
+    try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///tmp\",\"capabilities\":{\"textDocument\":{\"definition\":{\"linkSupport\":true},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true}}}}}");
+    try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+
+    // 1. Definition on `.port` and documentSymbol succeed without prior `didOpen`.
+    const def_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/definition\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":4,\"character\":16}}}}}}",
+        .{ext_uri},
+    );
+    defer gpa.free(def_req);
+    try sess.sendRaw(def_req);
+
+    const sym_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/documentSymbol\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+        .{ext_uri},
+    );
+    defer gpa.free(sym_req);
+    try sess.sendRaw(sym_req);
+
+    // 2. Non-existent `.zig` and non-Zig `.txt` files return empty results.
+    const miss_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/definition\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":0,\"character\":0}}}}}}",
+        .{missing_uri},
+    );
+    defer gpa.free(miss_req);
+    try sess.sendRaw(miss_req);
+
+    const txt_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/documentSymbol\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+        .{txt_uri},
+    );
+    defer gpa.free(txt_req);
+    try sess.sendRaw(txt_req);
+
+    // 3. Subsequent `didOpen` cleanly takes over the same URI with updated in-memory text.
+    const open_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"languageId\":\"zig\",\"version\":1,\"text\":\"pub const Updated = struct {{}};\\n\"}}}}}}",
+        .{ext_uri},
+    );
+    defer gpa.free(open_req);
+    try sess.sendRaw(open_req);
+
+    const sym_after_open = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/documentSymbol\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+        .{ext_uri},
+    );
+    defer gpa.free(sym_after_open);
+    try sess.sendRaw(sym_after_open);
+
+    try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\",\"params\":null}");
+    try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    try sess.run(io, .{ .enable_bsp_on_save = false });
+    try std.testing.expectEqual(@as(u8, 0), sess.exit_code);
+
+    const def_links = sess.responseById(2).?.get("result").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), def_links.len);
+    try std.testing.expectEqual(@as(i64, 1), def_links[0].object.get("targetSelectionRange").?.object.get("start").?.object.get("line").?.integer);
+
+    const syms = sess.responseById(3).?.get("result").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), syms.len);
+
+    try std.testing.expectEqual(@as(usize, 0), sess.responseById(4).?.get("result").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 0), sess.responseById(5).?.get("result").?.array.items.len);
+
+    const updated_syms = sess.responseById(6).?.get("result").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), updated_syms.len);
+    try std.testing.expectEqualStrings("Updated", updated_syms[0].object.get("name").?.string);
 }

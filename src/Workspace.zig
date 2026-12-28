@@ -154,6 +154,10 @@ pub fn findByUri(self: *const Workspace, uri: []const u8) ?DocId {
     return self.store.findByUri(uri);
 }
 
+pub fn findOrLoadByUri(self: *Workspace, uri: []const u8) Allocator.Error!?DocId {
+    return try self.store.findOrLoadByUri(uri);
+}
+
 pub fn findByPath(self: *const Workspace, path: []const u8) ?DocId {
     return self.store.findByPath(path);
 }
@@ -1950,6 +1954,87 @@ test "Decl literals: struct/enum/union .decl and .fn(...) resolution, call site,
     try std.testing.expectEqual(lookupMember(idx, exec_scope, "initChecked").?, (try ws.resolveSymbolAt(id, @intCast(try_pos + 5))).?.decl.decl_index);
     const try_cs = (try ws.resolveCallSiteAt(id, @intCast(try_pos + "try .initChecked(".len))).?;
     try std.testing.expectEqual(lookupMember(idx, exec_scope, "initChecked").?, try_cs.callee.decl_index);
+}
+
+test "Decl literals: shadowed lexical fn does not hijack .create(...) struct init, enum tags, or postfix chains" {
+    const alloc = std.testing.allocator;
+    var ws = Workspace.init(alloc, null);
+    defer ws.deinit();
+
+    const src =
+        \\const Self = @This();
+        \\pub const Kind = enum { exe, lib };
+        \\pub const Options = struct {
+        \\    name: []const u8,
+        \\    kind: Kind,
+        \\};
+        \\pub const Step = struct {
+        \\    id: u32,
+        \\};
+        \\pub const Compile = struct {
+        \\    step: Step,
+        \\    pub fn create(owner: *Self, options: Options) *Compile {
+        \\        _ = owner;
+        \\        _ = options;
+        \\        return undefined;
+        \\    }
+        \\    pub fn selfPtr(self: *Compile) *Compile {
+        \\        return self;
+        \\    }
+        \\};
+        \\pub fn create(graph: u32, root: u32) *Self {
+        \\    _ = graph;
+        \\    _ = root;
+        \\    return undefined;
+        \\}
+        \\pub fn addExecutable(b: *Self, flag: bool) *Compile {
+        \\    if (flag) {
+        \\        const other: *Compile = if (flag) .create(b, .{ .name = "b", .kind = .lib }) else unreachable;
+        \\        _ = other;
+        \\    }
+        \\    return .create(b, .{
+        \\        .name = "a",
+        \\        .kind = .exe,
+        \\    });
+        \\}
+        \\pub fn chained(b: *Self) *Compile {
+        \\    return .create(b, .{ .name = "c", .kind = .exe }).selfPtr();
+        \\}
+    ;
+
+    const id = try ws.openDocument("file:///tmp/decl_literal_shadow.zig", 1, src);
+    const idx = try ws.ensureIndex(id);
+    const kind_scope = idx.decls[@backingInt(lookupMember(idx, .root, "Kind").?)].body_scope.unwrap().?;
+    const opts_scope = idx.decls[@backingInt(lookupMember(idx, .root, "Options").?)].body_scope.unwrap().?;
+    const compile_scope = idx.decls[@backingInt(lookupMember(idx, .root, "Compile").?)].body_scope.unwrap().?;
+    const compile_create = lookupMember(idx, compile_scope, "create").?;
+
+    // 1. `return .create(b, .{ .name = "a", .kind = .exe })` must bind Compile.create, not Self.create.
+    const ret_call = std.mem.find(u8, src, "return .create(b, .{\n").?;
+    const ret_cs = (try ws.resolveCallSiteAt(id, @intCast(ret_call + "return .create(".len))).?;
+    try std.testing.expectEqual(compile_create, ret_cs.callee.decl_index);
+    try std.testing.expect(!ret_cs.is_method_call);
+
+    const name_pos = std.mem.find(u8, src, ".name = \"a\"").?;
+    try std.testing.expectEqual(lookupMember(idx, opts_scope, "name").?, (try ws.resolveSymbolAt(id, @intCast(name_pos + 1))).?.decl.decl_index);
+
+    const kind_pos = std.mem.find(u8, src, ".kind = .exe,").?;
+    try std.testing.expectEqual(lookupMember(idx, opts_scope, "kind").?, (try ws.resolveSymbolAt(id, @intCast(kind_pos + 1))).?.decl.decl_index);
+    const exe_pos = std.mem.find(u8, src, ".exe,").?;
+    try std.testing.expectEqual(lookupMember(idx, kind_scope, "exe").?, (try ws.resolveSymbolAt(id, @intCast(exe_pos + 1))).?.decl.decl_index);
+
+    // 2. `if (flag) .create(...)` must not treat `if (flag)` as a grouped receiver expression.
+    const if_call = std.mem.find(u8, src, "if (flag) .create(").?;
+    const if_cs = (try ws.resolveCallSiteAt(id, @intCast(if_call + "if (flag) .create(".len))).?;
+    try std.testing.expectEqual(compile_create, if_cs.callee.decl_index);
+    try std.testing.expect(!if_cs.is_method_call);
+
+    const lib_pos = std.mem.find(u8, src, ".lib").?;
+    try std.testing.expectEqual(lookupMember(idx, kind_scope, "lib").?, (try ws.resolveSymbolAt(id, @intCast(lib_pos + 1))).?.decl.decl_index);
+
+    // 3. Postfix method call chained on a shadowed decl-literal call resolves through Compile.
+    const chain_pos = std.mem.find(u8, src, ").selfPtr()").?;
+    try std.testing.expectEqual(lookupMember(idx, compile_scope, "selfPtr").?, (try ws.resolveSymbolAt(id, @intCast(chain_pos + 2))).?.decl.decl_index);
 }
 
 test "R1: Workspace OOM resilience (checkAllAllocationFailures)" {

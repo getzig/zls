@@ -3069,11 +3069,14 @@ fn resolveExprTypeBeforeTokenWithEnv(
 
     // Optional builtin root found at the start of the chain (`@This()`, `@import(...)`, `@as(T, e)`, `@FieldType(...)`).
     var builtin_base: ?ExprBeforeResult = null;
+    // Tracks an unconsumed leading `.` so decl literals (`.create(...)`) never fall back to lexical scope.
+    var leading_dot_tok: ?Ast.TokenIndex = null;
 
     while (cur_tok > 0 and seg_len < segments.len) {
         const prev = cur_tok - 1;
         const ptag = tree.tokenTag(prev);
         if (ptag == .identifier) {
+            leading_dot_tok = null;
             var seg: ChainSegment = .{ .name = stripQuotedIdent(tree.tokenSlice(prev)) };
             seg.ops_len = pending_len;
             @memcpy(seg.ops[0..pending_len], pending_ops[0..pending_len]);
@@ -3081,7 +3084,8 @@ fn resolveExprTypeBeforeTokenWithEnv(
             segments[seg_len] = seg;
             seg_len += 1;
 
-            if (prev >= 2 and tree.tokenTag(prev - 1) == .period) {
+            if (prev >= 1 and tree.tokenTag(prev - 1) == .period) {
+                leading_dot_tok = prev - 1;
                 cur_tok = prev - 1;
                 continue;
             }
@@ -3089,6 +3093,7 @@ fn resolveExprTypeBeforeTokenWithEnv(
         } else if (ptag == .r_paren) {
             const lp = findMatchingLParen(tree, prev) orelse break;
             if (lp > 0 and tree.tokenTag(lp - 1) == .builtin) {
+                leading_dot_tok = null;
                 const bname = tree.tokenSlice(lp - 1);
                 if (std.mem.eql(u8, bname, "@This")) {
                     builtin_base = .{
@@ -3159,17 +3164,22 @@ fn resolveExprTypeBeforeTokenWithEnv(
                 }
                 break;
             }
-            // Grouped expression `(expr)` vs call `callee(...)`.
+            // Grouped expression `(expr)` vs call `callee(...)`; exclude control-flow conditions like `if (cond) .create(...)`.
             const is_call = lp > 0 and switch (tree.tokenTag(lp - 1)) {
                 .identifier, .r_paren, .r_bracket, .question_mark, .asterisk, .period_asterisk => true,
                 else => false,
             };
+            const is_control_cond = lp > 0 and switch (tree.tokenTag(lp - 1)) {
+                .keyword_if, .keyword_while, .keyword_for, .keyword_switch => true,
+                else => false,
+            };
             if (!is_call) {
-                if (seg_len == 0 and pending_len == 0) {
+                if (!is_control_cond and seg_len == 0 and pending_len == 0) {
                     return try resolveExprTypeBeforeTokenWithEnv(self, doc_id, scope, env_id, prev, depth + 1);
                 }
                 break;
             }
+            leading_dot_tok = null;
             if (pending_len < pending_ops.len) {
                 pending_ops[pending_len] = .{ .call = .{ .lparen = lp, .rparen = prev } };
                 pending_len += 1;
@@ -3178,6 +3188,7 @@ fn resolveExprTypeBeforeTokenWithEnv(
             continue;
         } else if (ptag == .r_bracket) {
             const lb = findMatchingLBracket(tree, prev) orelse break;
+            leading_dot_tok = null;
             if (pending_len < pending_ops.len) {
                 pending_ops[pending_len] = if (bracketRangeHasSliceEllipsis(tree, lb, prev)) .slice else .index;
                 pending_len += 1;
@@ -3185,6 +3196,7 @@ fn resolveExprTypeBeforeTokenWithEnv(
             cur_tok = lb;
             continue;
         } else if (ptag == .period_asterisk) {
+            leading_dot_tok = null;
             if (pending_len < pending_ops.len) {
                 pending_ops[pending_len] = .deref;
                 pending_len += 1;
@@ -3192,6 +3204,7 @@ fn resolveExprTypeBeforeTokenWithEnv(
             cur_tok = prev;
             continue;
         } else if (ptag == .question_mark and prev > 0 and tree.tokenTag(prev - 1) == .period) {
+            leading_dot_tok = null;
             if (pending_len < pending_ops.len) {
                 pending_ops[pending_len] = .unwrap;
                 pending_len += 1;
@@ -3208,6 +3221,13 @@ fn resolveExprTypeBeforeTokenWithEnv(
 
     if (builtin_base) |base| {
         cur_res = try applyPostfixOps(self, doc_id, scope, env_id, base, false, pending_ops[0..pending_len], depth + 1);
+    } else if (leading_dot_tok) |dot_tok| {
+        if (seg_len == 0) return .{};
+        next_seg_rev = seg_len - 1;
+        const root_seg = segments[next_seg_rev];
+        const et = (try resolveExpectedEnumTargetDepth(self, doc_id, tree.tokenStart(dot_tok), depth + 1)) orelse return .{};
+        const root_base = (try resolveLeadingDotMember(self, et, root_seg.name, depth + 1)) orelse return .{};
+        cur_res = try applyPostfixOps(self, doc_id, scope, env_id, root_base, false, root_seg.ops[0..root_seg.ops_len], depth + 1);
     } else {
         if (seg_len == 0) return .{};
         next_seg_rev = seg_len - 1;
@@ -3247,6 +3267,39 @@ fn resolveExprTypeBeforeTokenWithEnv(
     }
 
     return cur_res;
+}
+
+fn resolveLeadingDotMember(
+    self: *Store,
+    et: ExpectedEnumTarget,
+    name: []const u8,
+    depth: u8,
+) Allocator.Error!?ExprBeforeResult {
+    switch (et.kind) {
+        .enum_or_union, .container_decl => {
+            const tidx = try self.ensureIndex(et.doc_id);
+            const mdecl = lookupMemberForEnumTarget(tidx, et, name) orelse return null;
+            const md = tidx.decls[@backingInt(mdecl)];
+            if (md.kind == .enum_field) {
+                return .{
+                    .ty = .{ .container = .{
+                        .doc_id = et.doc_id,
+                        .scope = et.scope,
+                        .name = self.containerName(et.doc_id, et.scope),
+                        .env_id = et.env_id,
+                    } },
+                    .is_namespace_or_type = false,
+                };
+            }
+            const m_ty = try resolveDeclTypeWithEnv(self, et.doc_id, mdecl, et.env_id, depth + 1);
+            if (m_ty == .unknown) return null;
+            return .{
+                .ty = m_ty,
+                .is_namespace_or_type = try isDeclTypeOrNamespace(self, et.doc_id, md, depth + 1),
+            };
+        },
+        .field_enum, .decl_enum => return null,
+    }
 }
 
 fn bracketRangeHasSliceEllipsis(tree: *const Ast, lb_tok: Ast.TokenIndex, rb_tok: Ast.TokenIndex) bool {
@@ -3582,27 +3635,7 @@ pub fn resolveCalleeBeforeLParen(
     const callee_res = try resolveExprTypeBeforeToken(self, doc_id, scope, lparen_tok, depth + 1);
     const sym = switch (callee_res.ty) {
         .function => |s| s,
-        else => {
-            // Decl literal call `.fn_name(args...)` resolved from enclosing expected result type
-            // (e.g. `falcon.defaultRuntimeOptions(.exact(2))`, `const d: Duration = .fromSeconds(5)`).
-            if (lparen_tok >= 2 and tree.tokenTag(lparen_tok - 1) == .identifier and tree.tokenTag(lparen_tok - 2) == .period) {
-                const dot_off = tree.tokenStart(lparen_tok - 2);
-                if (try resolveExpectedEnumTargetDepth(self, doc_id, dot_off, depth + 1)) |et| {
-                    const tidx = try self.ensureIndex(et.doc_id);
-                    const fname = stripQuotedIdent(tree.tokenSlice(lparen_tok - 1));
-                    if (lookupMemberForEnumTarget(tidx, et, fname)) |mdecl| {
-                        const mty = try resolveDeclTypeWithEnv(self, et.doc_id, mdecl, et.env_id, depth + 1);
-                        if (mty == .function) {
-                            return .{
-                                .sym = mty.function,
-                                .is_method_call = false,
-                            };
-                        }
-                    }
-                }
-            }
-            return null;
-        },
+        else => return null,
     };
 
     // Determine whether this is a method call `value.method(...)` vs function-pointer field or namespace call.
