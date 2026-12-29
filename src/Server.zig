@@ -83,7 +83,9 @@ workspace: Workspace,
 config: Config = .{},
 
 zig_exe: ?[]u8 = null,
+zig_version: ?[]u8 = null,
 lib_dir: ?[]u8 = null,
+explicit_lib_dir: bool = false,
 global_cache_dir: ?[]u8 = null,
 lifecycle: Lifecycle = .uninitialized,
 client_snippet_support: bool = false,
@@ -119,6 +121,8 @@ pub fn init(
 
     var zig_exe_owned: ?[]u8 = null;
     errdefer if (zig_exe_owned) |p| gpa.free(p);
+    var zig_version_owned: ?[]u8 = null;
+    errdefer if (zig_version_owned) |p| gpa.free(p);
     var lib_dir_owned: ?[]u8 = null;
     errdefer if (lib_dir_owned) |p| gpa.free(p);
     var global_cache_owned: ?[]u8 = null;
@@ -131,6 +135,7 @@ pub fn init(
                 defer env.deinit(gpa);
                 try ws.setStdDir(env.std_dir);
                 zig_exe_owned = try gpa.dupe(u8, env.zig_exe);
+                if (env.version.len > 0) zig_version_owned = try gpa.dupe(u8, env.version);
                 if (env.lib_dir.len > 0) lib_dir_owned = try gpa.dupe(u8, env.lib_dir);
                 if (env.global_cache_dir.len > 0) global_cache_owned = try gpa.dupe(u8, env.global_cache_dir);
             } else |_| {}
@@ -147,6 +152,7 @@ pub fn init(
         .workspace = ws,
         .config = .{ .enable_bsp_on_save = options.enable_bsp_on_save },
         .zig_exe = zig_exe_owned,
+        .zig_version = zig_version_owned,
         .lib_dir = lib_dir_owned,
         .global_cache_dir = global_cache_owned,
         .worker = worker_ptr,
@@ -171,6 +177,7 @@ pub fn deinit(self: *Server) void {
     self.published_closed_uris.deinit(self.gpa);
     self.config.deinit(self.gpa);
     if (self.zig_exe) |p| self.gpa.free(p);
+    if (self.zig_version) |p| self.gpa.free(p);
     if (self.lib_dir) |p| self.gpa.free(p);
     if (self.global_cache_dir) |p| self.gpa.free(p);
     self.workspace.deinit();
@@ -1009,6 +1016,8 @@ fn handleInitialize(self: *Server, arena: Allocator, req_id: ?Transport.RequestI
                     self.refreshToolchainEnv();
                 }
             }
+            // Prefer the workspace's own `lib/std` when editing `ziglang/zig` directly.
+            self.applySelfHostedStdDirIfNeeded();
         }
     }
 
@@ -1192,18 +1201,56 @@ fn isPathInsideWorkspace(self: *const Server, doc_path: []const u8) bool {
     return false;
 }
 
+/// When editing the `ziglang/zig` compiler repository itself without an explicit `zig_lib_path`,
+/// resolve `@import("std")` to `<workspace>/lib/std` instead of the installed toolchain's copy.
+fn applySelfHostedStdDirIfNeeded(self: *Server) void {
+    if (self.explicit_lib_dir) return;
+    const io = self.io orelse return;
+    const compiler_root = self.findZigCompilerWorkspaceRoot(io) orelse return;
+    const repo_lib = std.Io.Dir.path.join(self.gpa, &.{ compiler_root, "lib" }) catch return;
+    defer self.gpa.free(repo_lib);
+    const repo_std = std.Io.Dir.path.join(self.gpa, &.{ repo_lib, "std" }) catch return;
+    defer self.gpa.free(repo_std);
+
+    self.workspace.setStdDir(repo_std) catch {};
+    if (!optStrEql(self.lib_dir, repo_lib)) {
+        if (self.gpa.dupe(u8, repo_lib)) |dup| {
+            if (self.lib_dir) |old| self.gpa.free(old);
+            self.lib_dir = dup;
+        } else |_| {}
+    }
+}
+
+fn findZigCompilerWorkspaceRoot(self: *const Server, io: Io) ?[]const u8 {
+    if (self.workspace.rootPath()) |root| {
+        if (BuildHost.isZigCompilerRepo(self.gpa, io, root)) return root;
+    }
+    for (self.workspace_folders.items) |folder| {
+        if (BuildHost.isZigCompilerRepo(self.gpa, io, folder)) return folder;
+    }
+    return null;
+}
+
 fn refreshToolchainEnv(self: *Server) void {
     const io = self.io orelse return;
     const exe = self.effectiveZigExe();
     if (BuildHost.discoverZigEnv(self.gpa, io, exe)) |env_val| {
         var env = env_val;
         defer env.deinit(self.gpa);
-        self.workspace.setStdDir(env.std_dir) catch {};
-        if (env.lib_dir.len > 0) {
-            if (self.gpa.dupe(u8, env.lib_dir)) |dup| {
-                if (self.lib_dir) |old| self.gpa.free(old);
-                self.lib_dir = dup;
+        if (env.version.len > 0) {
+            if (self.gpa.dupe(u8, env.version)) |dup| {
+                if (self.zig_version) |old| self.gpa.free(old);
+                self.zig_version = dup;
             } else |_| {}
+        }
+        if (!self.explicit_lib_dir and self.findZigCompilerWorkspaceRoot(io) == null) {
+            self.workspace.setStdDir(env.std_dir) catch {};
+            if (env.lib_dir.len > 0) {
+                if (self.gpa.dupe(u8, env.lib_dir)) |dup| {
+                    if (self.lib_dir) |old| self.gpa.free(old);
+                    self.lib_dir = dup;
+                } else |_| {}
+            }
         }
         if (env.global_cache_dir.len > 0) {
             if (self.gpa.dupe(u8, env.global_cache_dir)) |dup| {
@@ -1356,7 +1403,13 @@ fn applyConfigJson(self: *Server, raw: std.json.Value) !ConfigChange {
         }
     }
     if (obj.get("zig_lib_path")) |v| {
-        if (v == .string and v.string.len > 0) {
+        if (v == .null or (v == .string and v.string.len == 0)) {
+            if (self.explicit_lib_dir) {
+                self.explicit_lib_dir = false;
+                chg.bsp_changed = true;
+            }
+        } else if (v == .string) {
+            self.explicit_lib_dir = true;
             if (!optStrEql(self.lib_dir, v.string)) {
                 const lib_dup = try self.gpa.dupe(u8, v.string);
                 if (self.lib_dir) |old| self.gpa.free(old);
@@ -1715,9 +1768,10 @@ fn makeRefreshSpec(self: *const Server, build_root: []const u8, run_check: bool,
     return .{
         .build_root = build_root,
         .zig_exe = self.effectiveZigExe(),
+        .zig_version = self.zig_version,
         .lib_dir = self.lib_dir,
         .global_cache_dir = self.global_cache_dir,
-        .step_name = self.config.stepName(),
+        .step_name = self.config.build_on_save_step,
         .build_args = @ptrCast(self.config.build_on_save_args),
         .run_check = run_check,
         .force_restart = force_restart,
@@ -3550,4 +3604,76 @@ test "Server: read-only disk fallback serves external .zig files without prior d
     const updated_syms = sess.responseById(6).?.get("result").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), updated_syms.len);
     try std.testing.expectEqualStrings("Updated", updated_syms[0].object.get("name").?.string);
+}
+
+test "Server prefers workspace lib/std for ziglang/zig repos unless zig_lib_path is explicit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "" });
+    try tmp.dir.createDirPath(io, "lib/std");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/std/std.zig", .data = "pub const marker: u32 = 1;\n" });
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "" });
+
+    const repo_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(repo_path);
+    const expected_lib = try std.Io.Dir.path.join(gpa, &.{ repo_path, "lib" });
+    defer gpa.free(expected_lib);
+    const repo_uri = try Transport.pathToUri(gpa, repo_path);
+    defer gpa.free(repo_uri);
+
+    // 1. Default initialize picks `<repo>/lib`.
+    {
+        var out_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var empty_in = std.Io.Reader.fixed("");
+        var srv = try Server.init(gpa, io, &empty_in, &out_buf.writer, .{
+            .enable_bsp_on_save = false,
+            .discover_toolchain = false,
+        });
+        defer srv.deinit();
+
+        const init_json = try std.fmt.allocPrint(gpa, "{{\"rootUri\":\"{s}\"}}", .{repo_uri});
+        defer gpa.free(init_json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, init_json, .{});
+        defer parsed.deinit();
+
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        try srv.handleInitialize(arena_state.allocator(), .{ .integer = 1 }, parsed.value);
+
+        try std.testing.expect(srv.lib_dir != null);
+        try std.testing.expectEqualStrings(expected_lib, srv.lib_dir.?);
+    }
+
+    // 2. Explicit `zig_lib_path` is preserved and not overridden by compiler repo detection.
+    {
+        var out_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var empty_in = std.Io.Reader.fixed("");
+        var srv = try Server.init(gpa, io, &empty_in, &out_buf.writer, .{
+            .enable_bsp_on_save = false,
+            .discover_toolchain = false,
+        });
+        defer srv.deinit();
+
+        const init_json = try std.fmt.allocPrint(
+            gpa,
+            "{{\"rootUri\":\"{s}\",\"initializationOptions\":{{\"zig_lib_path\":\"/custom/zig/lib\"}}}}",
+            .{repo_uri},
+        );
+        defer gpa.free(init_json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, init_json, .{});
+        defer parsed.deinit();
+
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        try srv.handleInitialize(arena_state.allocator(), .{ .integer = 1 }, parsed.value);
+
+        try std.testing.expectEqualStrings("/custom/zig/lib", srv.lib_dir.?);
+        try std.testing.expect(srv.explicit_lib_dir);
+    }
 }

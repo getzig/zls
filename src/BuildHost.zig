@@ -10,6 +10,7 @@
 //! - `runOnce`: one-shot convenience built directly on `PersistentSession`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Configuration = std.Build.Configuration;
@@ -345,8 +346,10 @@ pub const Snapshot = struct {
 pub const SessionOptions = struct {
     zig_lib_dir: ?[]const u8 = null,
     global_cache_dir: ?[]const u8 = null,
+    /// Optional pre-probed `zig env` version string to avoid an extra probe before BSP ABI checks.
+    zig_version: ?[]const u8 = null,
     /// Optional custom top-level step name for `.check` target
-    /// (falls back to `"check"` -> reachable `.compile` steps -> `default_step`).
+    /// (`null` tries `"check"` -> reachable `.compile` steps -> `default_step`).
     check_step_name: ?[]const u8 = null,
     /// Extra CLI arguments forwarded to `zig build --listen=-` (e.g. `"-Doptimize=ReleaseSafe"`).
     build_args: []const []const u8 = &.{},
@@ -355,6 +358,37 @@ pub const SessionOptions = struct {
     /// Optional out-pointer receiving trimmed stderr when `start()` fails (e.g. `build.zig` panic).
     failure_stderr_out: ?*?[]u8 = null,
 };
+
+/// Result of comparing the Zig compiler that built ZLS against the project's `zig` binary.
+/// `std.Build.Configuration` has no binary format header version, so cross-minor or cross-channel
+/// loads must be rejected before `Configuration.loadFile` can misread changed struct layouts.
+pub const ToolchainAbiCompatibility = enum {
+    compatible,
+    minor_mismatch,
+    channel_mismatch,
+    unparseable_target_version,
+};
+
+pub fn checkBspToolchainCompatibility(
+    host: std.SemanticVersion,
+    target_raw: []const u8,
+) ToolchainAbiCompatibility {
+    const trimmed = std.mem.trim(u8, target_raw, " \t\r\n");
+    const target = std.SemanticVersion.parse(trimmed) catch return .unparseable_target_version;
+    if (host.major != target.major or host.minor != target.minor) return .minor_mismatch;
+    if (isDevPreRelease(host.pre) != isDevPreRelease(target.pre)) return .channel_mismatch;
+    return .compatible;
+}
+
+fn isDevPreRelease(pre: ?[]const u8) bool {
+    const s = pre orelse return false;
+    if (s.len < 3) return false;
+    var i: usize = 0;
+    while (i + 3 <= s.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(s[i .. i + 3], "dev")) return true;
+    }
+    return false;
+}
 
 /// Unified target selector for `PersistentSession.run`, `PersistentSession.startWatch`, and `runOnce`.
 pub const RunTarget = enum {
@@ -703,11 +737,23 @@ pub fn findNearestBuildRoot(
 
 /// Returns true iff `dir_path` directly contains a readable `build.zig` file.
 pub fn hasBuildZig(gpa: Allocator, io: Io, dir_path: []const u8) bool {
+    return hasRelativeFile(gpa, io, dir_path, "build.zig");
+}
+
+/// Returns true iff `dir_path` looks like a self-hosted `ziglang/zig` compiler repository
+/// (`build.zig` + `lib/std/std.zig` + `src/main.zig`).
+pub fn isZigCompilerRepo(gpa: Allocator, io: Io, dir_path: []const u8) bool {
+    return hasRelativeFile(gpa, io, dir_path, "build.zig") and
+        hasRelativeFile(gpa, io, dir_path, "lib/std/std.zig") and
+        hasRelativeFile(gpa, io, dir_path, "src/main.zig");
+}
+
+fn hasRelativeFile(gpa: Allocator, io: Io, dir_path: []const u8, sub_path: []const u8) bool {
     if (dir_path.len == 0) return false;
     var stack_buf: [512]u8 = undefined;
     var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, gpa);
     const alloc = bfa.allocator();
-    const candidate = std.Io.Dir.path.resolve(alloc, &.{ dir_path, "build.zig" }) catch return false;
+    const candidate = std.Io.Dir.path.resolve(alloc, &.{ dir_path, sub_path }) catch return false;
     defer alloc.free(candidate);
     return fileExists(io, candidate);
 }
@@ -1134,6 +1180,7 @@ pub const PersistentSession = struct {
     local_cache_dir: []u8,
     zig_lib_dir: ?[]u8 = null,
     global_cache_dir: ?[]u8 = null,
+    zig_version: ?[]u8 = null,
     check_step_name: ?[]u8 = null,
     build_args: [][]u8 = &.{},
     abort_flag: ?*const std.atomic.Value(bool) = null,
@@ -1184,6 +1231,12 @@ pub const PersistentSession = struct {
             const global_cache_owned: ?[]u8 = if (options.global_cache_dir) |d| try gpa.dupe(u8, d) else null;
             errdefer if (global_cache_owned) |d| gpa.free(d);
 
+            const zig_version_owned: ?[]u8 = if (options.zig_version) |v|
+                (if (v.len > 0) try gpa.dupe(u8, v) else null)
+            else
+                null;
+            errdefer if (zig_version_owned) |v| gpa.free(v);
+
             const check_step_name_owned: ?[]u8 = if (options.check_step_name) |s|
                 (if (s.len > 0) try gpa.dupe(u8, s) else null)
             else
@@ -1216,6 +1269,7 @@ pub const PersistentSession = struct {
                 .local_cache_dir = local_cache_owned,
                 .zig_lib_dir = zig_lib_owned,
                 .global_cache_dir = global_cache_owned,
+                .zig_version = zig_version_owned,
                 .check_step_name = check_step_name_owned,
                 .build_args = build_args_owned,
                 .abort_flag = options.abort_flag,
@@ -1251,6 +1305,7 @@ pub const PersistentSession = struct {
         self.gpa.free(self.local_cache_dir);
         if (self.zig_lib_dir) |d| self.gpa.free(d);
         if (self.global_cache_dir) |d| self.gpa.free(d);
+        if (self.zig_version) |v| self.gpa.free(v);
         if (self.check_step_name) |s| self.gpa.free(s);
         for (self.build_args) |a| self.gpa.free(a);
         if (self.build_args.len > 0) self.gpa.free(self.build_args);
@@ -1380,6 +1435,10 @@ pub const PersistentSession = struct {
                 if (self.check_step) |idx| {
                     single_buf[0] = idx;
                     return single_buf[0..1];
+                }
+                // Avoid compiling the full Zig compiler on every save when `ziglang/zig` has no `check` step.
+                if (self.check_step_name == null and isZigCompilerRepo(self.gpa, self.io, self.project_dir)) {
+                    return error.NoCheckStep;
                 }
                 if (self.fallback_compile_steps.len > 0) {
                     return self.fallback_compile_steps;
@@ -1714,6 +1773,7 @@ pub const PersistentSession = struct {
 
     fn spawnAndConfigure(self: *PersistentSession) !void {
         self.clearLastStderr();
+        try self.verifyBspToolchainAbi();
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(self.gpa);
         try argv.ensureTotalCapacity(self.gpa, 3 + self.build_args.len);
@@ -1799,7 +1859,15 @@ pub const PersistentSession = struct {
         const file = try Io.Dir.cwd().openFile(self.io, cfg_path, .{});
         defer file.close(self.io);
 
-        const cfg = try Configuration.loadFile(arena, self.io, file);
+        const cfg = Configuration.loadFile(arena, self.io, file) catch |err| {
+            const target_ver = self.zig_version orelse "unknown";
+            self.clearLastStderr();
+            self.last_stderr = self.gpa.print(
+                "Failed to decode Zig BSP configuration from Zig {s} (ZLS built with Zig {f}): {s}. Rebuild or update ZLS to match this Zig commit.",
+                .{ target_ver, builtin.zig_version, @errorName(err) },
+            ) catch &.{};
+            return err;
+        };
         self.default_step = cfg.default_step;
 
         const all_names = try self.gpa.alloc([]u8, cfg.steps.len);
@@ -2441,9 +2509,27 @@ pub const PersistentSession = struct {
         }
     }
 
+    fn verifyBspToolchainAbi(self: *PersistentSession) !void {
+        if (self.zig_version == null) {
+            self.ensureEnvProbed();
+        }
+        const target_ver = self.zig_version orelse return;
+        switch (checkBspToolchainCompatibility(builtin.zig_version, target_ver)) {
+            .compatible, .unparseable_target_version => return,
+            .minor_mismatch, .channel_mismatch => {
+                self.clearLastStderr();
+                self.last_stderr = self.gpa.print(
+                    "BSP disabled: ZLS was built with Zig {f}, but project uses Zig {s} (binary build configuration ABI differs). Use a matching ZLS build.",
+                    .{ builtin.zig_version, target_ver },
+                ) catch &.{};
+                return error.IncompatibleZigToolchain;
+            },
+        }
+    }
+
     fn ensureEnvProbed(self: *PersistentSession) void {
         if (self.env_probed) return;
-        if (self.zig_lib_dir != null and self.global_cache_dir != null) {
+        if (self.zig_lib_dir != null and self.global_cache_dir != null and self.zig_version != null) {
             self.env_probed = true;
             return;
         }
@@ -2456,6 +2542,9 @@ pub const PersistentSession = struct {
         }
         if (self.global_cache_dir == null and env.global_cache_dir.len > 0) {
             self.global_cache_dir = self.gpa.dupe(u8, env.global_cache_dir) catch null;
+        }
+        if (self.zig_version == null and env.version.len > 0) {
+            self.zig_version = self.gpa.dupe(u8, env.version) catch null;
         }
         self.env_probed = true;
     }
@@ -4415,4 +4504,79 @@ test "BuildHost StderrRingBuffer, computeStepTimeout, and resolveTargetSteps" {
     try std.testing.expectEqual(s_check, (try session.resolveTargetSteps(.check, &single))[0]);
     session.check_step_name = @constCast("my-check");
     try std.testing.expectEqual(s_custom, (try session.resolveTargetSteps(.check, &single))[0]);
+}
+
+test "checkBspToolchainCompatibility guards minor and dev/stable ABI mismatches" {
+    const host_17: std.SemanticVersion = .{ .major = 0, .minor = 17, .patch = 1 };
+    try std.testing.expectEqual(ToolchainAbiCompatibility.compatible, checkBspToolchainCompatibility(host_17, "0.17.1"));
+    try std.testing.expectEqual(ToolchainAbiCompatibility.compatible, checkBspToolchainCompatibility(host_17, "0.17.0"));
+    try std.testing.expectEqual(ToolchainAbiCompatibility.minor_mismatch, checkBspToolchainCompatibility(host_17, "0.18.0-dev.42+abc"));
+    try std.testing.expectEqual(ToolchainAbiCompatibility.channel_mismatch, checkBspToolchainCompatibility(host_17, "0.17.0-dev.12+def"));
+    try std.testing.expectEqual(ToolchainAbiCompatibility.unparseable_target_version, checkBspToolchainCompatibility(host_17, "not-a-version"));
+
+    const host_18_dev: std.SemanticVersion = .{ .major = 0, .minor = 18, .patch = 0, .pre = "dev.10" };
+    try std.testing.expectEqual(ToolchainAbiCompatibility.compatible, checkBspToolchainCompatibility(host_18_dev, "0.18.0-dev.99+deadbeef"));
+    try std.testing.expectEqual(ToolchainAbiCompatibility.channel_mismatch, checkBspToolchainCompatibility(host_18_dev, "0.18.0"));
+    try std.testing.expectEqual(ToolchainAbiCompatibility.minor_mismatch, checkBspToolchainCompatibility(host_18_dev, "0.17.1"));
+}
+
+test "PersistentSession rejects ABI-mismatched Zig before spawn and skips fallback check in compiler repo" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Fake ziglang/zig compiler repo layout.
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "" });
+    try tmp.dir.createDirPath(io, "lib/std");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/std/std.zig", .data = "" });
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "" });
+
+    const repo_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(repo_path);
+    try std.testing.expect(isZigCompilerRepo(gpa, io, repo_path));
+
+    // Ordinary project without lib/std/std.zig is not misclassified.
+    var app_tmp = std.testing.tmpDir(.{});
+    defer app_tmp.cleanup();
+    try app_tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "" });
+    try app_tmp.dir.createDirPath(io, "src");
+    try app_tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "" });
+    const app_path = try app_tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(app_path);
+    try std.testing.expect(!isZigCompilerRepo(gpa, io, app_path));
+
+    // ABI guard fires before spawning the fake zig executable.
+    const mismatched = if (builtin.zig_version.minor == 17) "0.18.0-dev.42+abc" else "0.17.1";
+    var err_msg: ?[]u8 = null;
+    defer if (err_msg) |m| gpa.free(m);
+    try std.testing.expectError(
+        error.IncompatibleZigToolchain,
+        PersistentSession.start(gpa, io, "/nonexistent/zig", repo_path, .{
+            .zig_version = mismatched,
+            .failure_stderr_out = &err_msg,
+        }),
+    );
+    try std.testing.expect(err_msg != null);
+    try std.testing.expect(std.mem.find(u8, err_msg.?, "binary build configuration ABI differs") != null);
+
+    // Without an explicit check step, a compiler repo without a `check` step does not compile stage3 on save.
+    var fb = [_]Configuration.Step.Index{@fromBackingInt(@as(u32, 1))};
+    var single: [1]Configuration.Step.Index = undefined;
+    var sess: PersistentSession = .{
+        .gpa = gpa,
+        .io = io,
+        .zig_exe = &.{},
+        .project_dir = repo_path,
+        .local_cache_dir = &.{},
+        .default_step = @fromBackingInt(@as(u32, 0)),
+        .fallback_compile_steps = &fb,
+    };
+    try std.testing.expectError(error.NoCheckStep, sess.resolveTargetSteps(.check, &single));
+
+    // Explicit check step overrides the compiler-repo guard.
+    sess.check_step_name = @constCast("check");
+    try std.testing.expectEqualSlices(Configuration.Step.Index, &fb, try sess.resolveTargetSteps(.check, &single));
 }

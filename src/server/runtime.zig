@@ -44,9 +44,10 @@ pub const BspCommandOutcome = struct {
 pub const RefreshSpec = struct {
     build_root: []const u8,
     zig_exe: []const u8,
+    zig_version: ?[]const u8 = null,
     lib_dir: ?[]const u8,
     global_cache_dir: ?[]const u8,
-    step_name: []const u8,
+    step_name: ?[]const u8 = null,
     build_args: []const []const u8,
     run_check: bool,
     force_restart: bool,
@@ -129,6 +130,7 @@ const BspSessionPool = struct {
         var session = try BuildHost.PersistentSession.start(gpa, io, spec.zig_exe, spec.build_root, .{
             .zig_lib_dir = spec.lib_dir,
             .global_cache_dir = spec.global_cache_dir,
+            .zig_version = spec.zig_version,
             .check_step_name = spec.step_name,
             .build_args = spec.build_args,
             .abort_flag = abort_flag,
@@ -354,6 +356,7 @@ const BspSessionPool = struct {
                         if (BuildHost.runOnce(gpa, io, spec.zig_exe, spec.build_root, .{
                             .zig_lib_dir = spec.lib_dir,
                             .global_cache_dir = spec.global_cache_dir,
+                            .zig_version = spec.zig_version,
                             .check_step_name = spec.step_name,
                             .build_args = extra_args.items,
                             .abort_flag = abort_flag,
@@ -416,9 +419,10 @@ const WorkerJob = union(enum) {
     const RefreshJob = struct {
         build_root: []u8,
         zig_exe: []u8,
+        zig_version: ?[]u8,
         lib_dir: ?[]u8,
         global_cache_dir: ?[]u8,
-        step_name: []u8,
+        step_name: ?[]u8,
         build_args: [][]u8,
         run_check: bool,
         force_restart: bool,
@@ -430,6 +434,7 @@ const WorkerJob = union(enum) {
             return .{
                 .build_root = self.build_root,
                 .zig_exe = self.zig_exe,
+                .zig_version = self.zig_version,
                 .lib_dir = self.lib_dir,
                 .global_cache_dir = self.global_cache_dir,
                 .step_name = self.step_name,
@@ -445,9 +450,10 @@ const WorkerJob = union(enum) {
         fn deinit(self: *RefreshJob, gpa: Allocator) void {
             gpa.free(self.build_root);
             gpa.free(self.zig_exe);
+            if (self.zig_version) |v| gpa.free(v);
             if (self.lib_dir) |p| gpa.free(p);
             if (self.global_cache_dir) |p| gpa.free(p);
-            gpa.free(self.step_name);
+            if (self.step_name) |s| gpa.free(s);
             for (self.build_args) |a| gpa.free(a);
             if (self.build_args.len > 0) gpa.free(self.build_args);
         }
@@ -1004,12 +1010,14 @@ pub const BspWorker = struct {
         errdefer gpa.free(root_d);
         const exe_d = try gpa.dupe(u8, spec.zig_exe);
         errdefer gpa.free(exe_d);
+        const ver_d: ?[]u8 = if (spec.zig_version) |v| try gpa.dupe(u8, v) else null;
+        errdefer if (ver_d) |v| gpa.free(v);
         const lib_d: ?[]u8 = if (spec.lib_dir) |p| try gpa.dupe(u8, p) else null;
         errdefer if (lib_d) |p| gpa.free(p);
         const cache_d: ?[]u8 = if (spec.global_cache_dir) |p| try gpa.dupe(u8, p) else null;
         errdefer if (cache_d) |p| gpa.free(p);
-        const step_d = try gpa.dupe(u8, spec.step_name);
-        errdefer gpa.free(step_d);
+        const step_d: ?[]u8 = if (spec.step_name) |s| try gpa.dupe(u8, s) else null;
+        errdefer if (step_d) |s| gpa.free(s);
 
         var args_list: std.ArrayList([]u8) = .empty;
         errdefer {
@@ -1023,6 +1031,7 @@ pub const BspWorker = struct {
         return .{
             .build_root = root_d,
             .zig_exe = exe_d,
+            .zig_version = ver_d,
             .lib_dir = lib_d,
             .global_cache_dir = cache_d,
             .step_name = step_d,
