@@ -1,7 +1,14 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const manifest = @import("build.zig.zon");
 
 const Optimize = if (@hasDecl(std.builtin, "Optimize")) std.builtin.Optimize else std.builtin.OptimizeMode;
+// Dev/master builds report `<major>.<minor>.<patch>-<pre>` (without `+<commit>`) so `zls --version`
+// automatically matches the Zig dev toolchain; stable builds report `build.zig.zon`'s `.version`.
+const version_string = if (builtin.zig_version.pre != null)
+    std.mem.sliceTo(builtin.zig_version_string, '+')
+else
+    manifest.version;
 
 fn createLibModule(
     b: *std.Build,
@@ -11,7 +18,7 @@ fn createLibModule(
     run_live_tests: bool,
 ) *std.Build.Module {
     const opts = b.addOptions();
-    opts.addOption([]const u8, "version", manifest.version);
+    opts.addOption([]const u8, "version", version_string);
     opts.addOption(bool, "run_live_tests", run_live_tests);
 
     const mod = b.createModule(.{
