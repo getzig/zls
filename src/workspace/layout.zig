@@ -409,7 +409,7 @@ fn computePackedBitWidth(
                 return null;
             }
             if (sc.kind == .container_struct) {
-                const is_packed = if (cd.layout_token) |lt| ttree.tokenTag(lt) == .keyword_packed else false;
+                const is_packed = if (cd.layout_token) |lt| Store.isPackedLayoutToken(ttree.tokenTag(lt)) else false;
                 if (!is_packed) return null;
                 if (cd.ast.arg.unwrap()) |arg_n| {
                     const pscope = sc.parent.unwrap() orelse .root;
@@ -484,7 +484,7 @@ fn computeContainerLayout(
                     if (tree.fullContainerDecl(&cbuf, cnode)) |cd| {
                         if (cd.layout_token) |lt| {
                             is_extern = tree.tokenTag(lt) == .keyword_extern;
-                            is_packed = tree.tokenTag(lt) == .keyword_packed;
+                            is_packed = Store.isPackedLayoutToken(tree.tokenTag(lt));
                         }
                         explicit_backing = cd.ast.arg.unwrap();
                     }
@@ -600,7 +600,7 @@ fn computeContainerLayout(
             var cbuf: [2]Ast.Node.Index = undefined;
             const cd = tree.fullContainerDecl(&cbuf, cnode) orelse return null;
             const is_extern = if (cd.layout_token) |lt| tree.tokenTag(lt) == .keyword_extern else false;
-            const is_packed = if (cd.layout_token) |lt| tree.tokenTag(lt) == .keyword_packed else false;
+            const is_packed = if (cd.layout_token) |lt| Store.isPackedLayoutToken(tree.tokenTag(lt)) else false;
             if (is_packed) {
                 if (cd.ast.arg.unwrap()) |backing_node| {
                     const pscope = sc.parent.unwrap() orelse .root;
@@ -730,22 +730,21 @@ test "layout: exact extern/packed, NPO optionals, auto estimate, packed union(T)
     defer store.deinit();
 
     const RealExtern = extern struct { a: u8, b: u32, c: u8, d: u64, e: u8 };
-    const RealPacked = packed struct { a: u3, b: u5, c: u16 };
+    const packed_kw = if (@hasField(std.zig.Token.Tag, "keyword_bitpack")) "bitpack" else "packed";
 
     const src =
-        \\pub const Header = extern struct { a: u8, b: u32, c: u8, d: u64, e: u8 };
-        \\pub const Flags = packed struct { a: u3, b: u5, c: u16 };
-        \\pub const AutoPair = struct { tag: u8, val: u64, flag: u8 };
-        \\pub const Status = enum(u16) { ok = 0, err = 1 };
-        \\pub const SmallEnum = enum { a, b, c };
-        \\pub const Node = struct { val: u64, next: ?*Node };
-        \\pub const BadCycle = struct { self_val: BadCycle };
-        \\pub const Tagged = union(enum) { int: u64, flag: bool };
-        \\pub const PackedReg = packed union(u16) { raw: u16, bits: packed struct(u16) { lo: u8, hi: u8 } };
-        \\pub const NamespaceOnly = struct { pub fn helper() void {} };
-        \\pub const ArrWrap = extern struct { buf: [4]u32, opt_u32: ?u32, opt_ptr: ?*u8, opt_slice: ?[]const u8 };
-        \\pub const arr4: [4]u64 = undefined;
-    ;
+        "pub const Header = extern struct { a: u8, b: u32, c: u8, d: u64, e: u8 };\n" ++
+        "pub const Flags = " ++ packed_kw ++ " struct { a: u3, b: u5, c: u16 };\n" ++
+        "pub const AutoPair = struct { tag: u8, val: u64, flag: u8 };\n" ++
+        "pub const Status = enum(u16) { ok = 0, err = 1 };\n" ++
+        "pub const SmallEnum = enum { a, b, c };\n" ++
+        "pub const Node = struct { val: u64, next: ?*Node };\n" ++
+        "pub const BadCycle = struct { self_val: BadCycle };\n" ++
+        "pub const Tagged = union(enum) { int: u64, flag: bool };\n" ++
+        "pub const PackedReg = " ++ packed_kw ++ " union(u16) { raw: u16, bits: " ++ packed_kw ++ " struct(u16) { lo: u8, hi: u8 } };\n" ++
+        "pub const NamespaceOnly = struct { pub fn helper() void {} };\n" ++
+        "pub const ArrWrap = extern struct { buf: [4]u32, opt_u32: ?u32, opt_ptr: ?*u8, opt_slice: ?[]const u8 };\n" ++
+        "pub const arr4: [4]u64 = undefined;\n";
 
     const id = try store.openDocument("file:///tmp/layout_full.zig", 1, src);
     const idx = try store.ensureIndex(id);
@@ -777,8 +776,8 @@ test "layout: exact extern/packed, NPO optionals, auto estimate, packed union(T)
     try std.testing.expect(l_header.is_exact);
 
     const l_flags = (try computeTypeLayout(&store, try sema.resolveDeclType(&store, id, Store.lookupMember(idx, .root, "Flags").?, 0))).?;
-    try std.testing.expectEqual(@as(u64, @sizeOf(RealPacked)), l_flags.size);
-    try std.testing.expectEqual(@as(u64, @alignOf(RealPacked)), l_flags.alignment);
+    try std.testing.expectEqual(@as(u64, @sizeOf(u24)), l_flags.size);
+    try std.testing.expectEqual(@as(u64, @alignOf(u24)), l_flags.alignment);
     try std.testing.expectEqual(@as(u64, 0), l_flags.padding);
     try std.testing.expect(l_flags.is_exact);
 

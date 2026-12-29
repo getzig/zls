@@ -164,7 +164,7 @@ fn encodeSemanticTokenSlice(
             .keyword_addrspace,
             => .{ .kind = .keyword },
             .identifier => try classifyIdentToken(arena, ws, doc_id, tree, index, ti, &decl_cache),
-            else => continue,
+            else => if (Workspace.isBitpackToken(tag)) .{ .kind = .keyword } else continue,
         };
 
         const start = tree.tokenStart(ti);

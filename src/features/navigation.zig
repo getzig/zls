@@ -8,6 +8,20 @@ const Transport = @import("../Transport.zig");
 const Workspace = @import("../Workspace.zig");
 const common = @import("common.zig");
 
+fn StringArrayHashMap(comptime V: type) type {
+    return if (@hasDecl(std, "StringArrayHashMapUnmanaged"))
+        std.StringArrayHashMapUnmanaged(V)
+    else
+        std.array_hash_map.String(V);
+}
+
+fn AutoArrayHashMap(comptime K: type, comptime V: type) type {
+    return if (@hasDecl(std, "AutoArrayHashMapUnmanaged"))
+        std.AutoArrayHashMapUnmanaged(K, V)
+    else
+        std.array_hash_map.Auto(K, V);
+}
+
 // -----------------------------------------------------------------------------
 // Go to Definition & Type Definition
 // -----------------------------------------------------------------------------
@@ -1052,7 +1066,7 @@ pub fn rename(
         }
     }
 
-    var by_uri: std.StringArrayHashMapUnmanaged(std.ArrayList(Transport.TextEdit)) = .empty;
+    var by_uri: StringArrayHashMap(std.ArrayList(Transport.TextEdit)) = .empty;
     for (locs) |loc| {
         const gop = try by_uri.getOrPut(arena, loc.uri);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
@@ -1499,7 +1513,7 @@ pub fn incomingCalls(
     const target_decl = tidx.decls[@backingInt(sym.decl_index)];
     if (target_decl.kind != .function) return &.{};
 
-    var by_caller: std.AutoArrayHashMapUnmanaged(Workspace.SymbolRef, std.ArrayList(Transport.Range)) = .empty;
+    var by_caller: AutoArrayHashMap(Workspace.SymbolRef, std.ArrayList(Transport.Range)) = .empty;
 
     const target_in_std = ws.isStdLibDoc(sym.doc_id);
     const initial_doc_count = ws.docCount();
@@ -1560,7 +1574,7 @@ pub fn outgoingCalls(
     const first_tok = tree.firstToken(body_node);
     const last_tok = tree.lastToken(body_node);
 
-    var by_callee: std.AutoArrayHashMapUnmanaged(Workspace.SymbolRef, std.ArrayList(Transport.Range)) = .empty;
+    var by_callee: AutoArrayHashMap(Workspace.SymbolRef, std.ArrayList(Transport.Range)) = .empty;
 
     var ti: Ast.TokenIndex = first_tok;
     while (ti <= last_tok and ti + 1 < tree.tokens.len) : (ti += 1) {

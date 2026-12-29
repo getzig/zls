@@ -1862,10 +1862,6 @@ pub const PersistentSession = struct {
                     const opt = step.extended.cast(&cfg, Configuration.Step.Options) orelse return error.InvalidConfiguration;
                     try options_contents.put(arena, opt.generated_file, opt.contents.slice(&cfg));
                 },
-                .translate_c => {
-                    const tc = step.extended.cast(&cfg, Configuration.Step.TranslateC) orelse return error.InvalidConfiguration;
-                    try self.generated_producers.put(self.gpa, tc.output_file, step_idx);
-                },
                 .write_file => {
                     const wf = step.extended.cast(&cfg, Configuration.Step.WriteFile) orelse return error.InvalidConfiguration;
                     try self.generated_producers.put(self.gpa, wf.generated_directory, step_idx);
@@ -1906,7 +1902,15 @@ pub const PersistentSession = struct {
                         0,
                     );
                 },
-                else => {},
+                else => {
+                    // `Step.TranslateC` was removed in Zig 0.18-dev; keep guarded for 0.17 builds.
+                    if (comptime @hasField(Configuration.Step.Tag, "translate_c")) {
+                        if (tag == .translate_c) {
+                            const tc = step.extended.cast(&cfg, Configuration.Step.TranslateC) orelse return error.InvalidConfiguration;
+                            try self.generated_producers.put(self.gpa, tc.output_file, step_idx);
+                        }
+                    }
+                },
             }
         }
 

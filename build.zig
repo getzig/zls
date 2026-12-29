@@ -1,10 +1,12 @@
 const std = @import("std");
 const manifest = @import("build.zig.zon");
 
+const Optimize = if (@hasDecl(std.builtin, "Optimize")) std.builtin.Optimize else std.builtin.OptimizeMode;
+
 fn createLibModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: Optimize,
     strip: ?bool,
     run_live_tests: bool,
 ) *std.Build.Module {

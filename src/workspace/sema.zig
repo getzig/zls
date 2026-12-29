@@ -2958,7 +2958,7 @@ fn findContainerScopeAtToken(
 ) ?struct { scope: ScopeIndex, next_tok: Ast.TokenIndex } {
     var kw = start_tok;
     const first_tag = tree.tokenTag(kw);
-    if (first_tag == .keyword_packed or first_tag == .keyword_extern) {
+    if (Store.isPackedLayoutToken(first_tag) or first_tag == .keyword_extern) {
         if (kw + 1 >= end_tok) return null;
         kw += 1;
     }

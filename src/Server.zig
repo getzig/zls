@@ -22,6 +22,13 @@ const freeCompilerDiagSlice = runtime.freeCompilerDiagSlice;
 
 const Server = @This();
 
+fn StringArrayHashMap(comptime V: type) type {
+    return if (@hasDecl(std, "StringArrayHashMapUnmanaged"))
+        std.StringArrayHashMapUnmanaged(V)
+    else
+        std.array_hash_map.String(V);
+}
+
 pub const Options = struct {
     enable_bsp_on_save: bool = true,
     discover_toolchain: bool = true,
@@ -95,7 +102,7 @@ next_server_req_id: i64 = 1,
 next_progress_token: u64 = 1,
 
 workspace_folders: std.ArrayList([]u8) = .empty,
-roots: std.StringArrayHashMapUnmanaged(RootState) = .{},
+roots: StringArrayHashMap(RootState) = .empty,
 saved_doc_hashes: std.AutoHashMapUnmanaged(Workspace.DocId, u64) = .empty,
 published_closed_uris: std.StringHashMapUnmanaged(void) = .empty,
 worker: ?*BspWorker = null,
@@ -1793,7 +1800,7 @@ fn publishDiagnosticsForAllOpenDocs(self: *Server, arena: Allocator) !void {
 
     // Publish compiler diagnostics for closed files (e.g. broken unopened `build.zig` or closed modules)
     // and clear any previously-published closed file URIs whose errors have resolved.
-    var closed_by_uri: std.StringArrayHashMapUnmanaged(std.ArrayList(Transport.Diagnostic)) = .empty;
+    var closed_by_uri: StringArrayHashMap(std.ArrayList(Transport.Diagnostic)) = .empty;
     for (compiler_diags) |cd| {
         if (cd.file_path.len == 0 or open_paths.contains(cd.file_path)) continue;
         const maybe_doc: ?*const Workspace.Document = if (self.workspace.findByPath(cd.file_path)) |did|

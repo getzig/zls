@@ -189,10 +189,12 @@ fn formatHoverSignature(
                 if (s.node.unwrap()) |cnode| {
                     var cbuf: [2]Ast.Node.Index = undefined;
                     if (tree.fullContainerDecl(&cbuf, cnode)) |cd| {
-                        const layout_prefix: []const u8 = if (cd.layout_token) |lt| switch (tree.tokenTag(lt)) {
-                            .keyword_extern => "extern ",
-                            .keyword_packed => "packed ",
-                            else => "",
+                        const layout_prefix: []const u8 = if (cd.layout_token) |lt| blk: {
+                            const lt_tag = tree.tokenTag(lt);
+                            if (lt_tag == .keyword_extern) break :blk "extern ";
+                            if (lt_tag == .keyword_packed) break :blk "packed ";
+                            if (Workspace.isBitpackToken(lt_tag)) break :blk "bitpack ";
+                            break :blk "";
                         } else "";
                         if (cd.ast.arg.unwrap()) |arg_n| {
                             const arg_src = std.mem.trim(u8, tree.getNodeSource(arg_n), " \t\r\n");

@@ -77,6 +77,8 @@ pub const findDeclOwningScope = store_mod.findDeclOwningScope;
 pub const extractDeclDocComment = store_mod.extractDeclDocComment;
 pub const isPathUnderDir = store_mod.isPathUnderDir;
 pub const isContainerDeclTag = store_mod.isContainerDeclTag;
+pub const isBitpackToken = store_mod.isBitpackToken;
+pub const isPackedLayoutToken = store_mod.isPackedLayoutToken;
 
 store: store_mod,
 

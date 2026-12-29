@@ -2111,7 +2111,11 @@ pub fn indexWorkspaceDir(self: *Store, root_dir: []const u8, max_files: usize) !
     var walker = try dir.walkSelectively(self.gpa);
     defer {
         while (walker.stack.items.len > 1) walker.leave(io);
-        walker.deinit();
+        if (comptime @TypeOf(Io.Dir.SelectiveWalker.deinit) == fn (*Io.Dir.SelectiveWalker, Io) void) {
+            walker.deinit(io);
+        } else {
+            walker.deinit();
+        }
     }
 
     var loaded: usize = 0;
@@ -4126,8 +4130,20 @@ pub fn docCount(self: *const Store) usize {
     return self.docs.items.len;
 }
 
+pub fn isBitpackToken(tag: std.zig.Token.Tag) bool {
+    if (comptime @hasField(std.zig.Token.Tag, "keyword_bitpack")) {
+        return tag == .keyword_bitpack;
+    }
+    return false;
+}
+
+pub fn isPackedLayoutToken(tag: std.zig.Token.Tag) bool {
+    return tag == .keyword_packed or isBitpackToken(tag);
+}
+
 pub fn docIdAt(self: *const Store, idx: usize) DocId {
-    std.debug.assert(idx < self.docs.items.len);
+    const assert = if (@hasDecl(std, "safety")) std.safety.assert else std.debug.assert;
+    assert(idx < self.docs.items.len);
     return @fromBackingInt(@as(u32, @intCast(idx)));
 }
 
